@@ -138,7 +138,7 @@ def _records():
 		"Estimate Template": [Row(name="ET-1")],
 		"Assembly": [Row(name="ASM-1")],
 		"Account": [Row(name="Bank - A", company="ACME", is_group=0, account_type="Bank")],
-		"GL Entry": [Row(name="GL-1", account="Bank - A", company="ACME", balance=BANK_BALANCE)],
+		"GL Entry": [Row(name="GL-1", account="Bank - A", posting_date=YESTERDAY, balance=BANK_BALANCE)],
 	}
 	per_project = {
 		"BOQ": dict(status="Approved", planned_amount=BOQ_AMOUNT),
@@ -182,6 +182,8 @@ class FakeSite:
 		self.rules = {}  # doctype -> record filter (if_owner, User Permission, query condition)
 		self.permlevels = {}  # (doctype, field) -> a level the caller does not hold
 		self.balance_reads = []
+		self.queries = []  # (doctype, filters) of every read that reached the database
+		self.form_dict = {}  # request parameters
 
 	# --- permission model ---
 	def has_permission(self, doctype, ptype="read", *args, **kwargs):
@@ -198,6 +200,7 @@ class FakeSite:
 		return [d for d in self.docs[doctype] if self.rules.get(doctype, lambda d: True)(d)]
 
 	def _select(self, doctype, filters, elevated):
+		self.queries.append((doctype, filters or {}))
 		if doctype not in self.docs:
 			raise LookupError(doctype)
 		if not elevated:
@@ -248,13 +251,20 @@ class FakeSite:
 			get_field=lambda f: SimpleNamespace(permlevel=2 if (doctype, f) in self.permlevels else 0),
 		)
 
-	def _get_balance_on(self, account=None, company=None, apply_gl_entry_permissions=False, **kwargs):
+	def _get_balance_on(
+		self, account, date=None, in_account_currency=True, apply_gl_entry_permissions=False, **kwargs
+	):
 		self.balance_reads.append(account)
+		date = date or self.form_dict.get("date")  # ERPNext falls back to the request, then to no limit
 		rows = self._visible("GL Entry") if apply_gl_entry_permissions else self.docs["GL Entry"]
-		return sum(d.balance for d in rows if d.account == account)
+		rows = [d for d in rows if d.account == account and (not date or d.posting_date <= str(date))]
+		return sum(d.balance if in_account_currency else d.get("company_balance", d.balance) for d in rows)
 
 	# --- frappe ---
-	def modules(self, conf, roles, persona):
+	def modules(self, user, conf, roles, persona):
+		def throw(message, exc):
+			raise exc(message)
+
 		class Sum:
 			def __init__(self, field):
 				self.field = field
@@ -274,8 +284,9 @@ class FakeSite:
 		# Reads only: a Persona, User or role write has nothing to call and fails the test.
 		frappe = SimpleNamespace(
 			conf=conf,
-			session=SimpleNamespace(user=USER),
+			session=SimpleNamespace(user=user),
 			PermissionError=Refused,
+			throw=throw,
 			get_roles=lambda user=None: list(roles),
 			has_permission=self.has_permission,
 			get_meta=self._get_meta,
@@ -309,6 +320,7 @@ class FakeSite:
 
 
 class HomeCase(unittest.TestCase):
+	user = USER
 	persona = None
 
 	def setUp(self):
@@ -319,17 +331,17 @@ class HomeCase(unittest.TestCase):
 	def use_persona(self, slug, enabled=1):
 		self.persona = Row(name="P", slug=slug, enabled=enabled)
 
-	def home(self):
-		modules = self.site.modules(self.conf, self.roles, self.persona)
+	def call_home(self, function, *args):
+		modules = self.site.modules(self.user, self.conf, self.roles, self.persona)
 		with patch.dict(sys.modules, modules):
 			load_module("buildsuite_core.api.permission", "api/permission.py")
-			module = load_module("buildsuite_core.api.home", "api/home.py")
-			module.resolved = module._resolve_role(USER)
-			module.dash = module.get_home_dashboard()
-		return module
+			return getattr(load_module("buildsuite_core.api.home", "api/home.py"), function)(*args)
+
+	def role(self):
+		return self.call_home("_resolve_role", self.user)
 
 	def dashboard(self):
-		return self.home().dash
+		return self.call_home("get_home_dashboard")
 
 	def shown(self, dash):
 		return [t["label"] for t in dash["snapshot"]], [a["key"] for a in dash["alerts"]]
@@ -353,28 +365,37 @@ class TestHomeRole(HomeCase):
 		for slug in ("director", "qs", "pm", "procurement", "store-keeper"):
 			with self.subTest(slug=slug):
 				self.map_role(slug)
-				home = self.home()
-				self.assertEqual(home.resolved, slug)
-				self.assertEqual(home.dash["role"], slug)
-				self.assertEqual(self.shown(home.dash), FULL_HOME[slug])
+				dash = self.dashboard()
+				self.assertEqual(dash["role"], slug)
+				self.assertEqual(self.shown(dash), FULL_HOME[slug])
 				self.assertEqual(self.roles, [V2_ROLE])
 
-	def test_site_map_wins_over_the_system_manager_fallback(self):
-		self.roles.append("System Manager")
-		self.map_role("director")
-		self.assertEqual(self.home().resolved, "director")
+	def test_administrator_and_system_manager_keep_the_admin_home(self):
+		# Frappe's get_roles("Administrator") returns every role on the site, mapped ones included.
+		self.map_role("store-keeper")
+		self.roles = [V2_ROLE, "BuildSuite Administrator", "Projects User", "System Manager"]
+		for user in ("Administrator", USER):
+			with self.subTest(user=user):
+				self.user, self.persona = user, None
+				dash = self.dashboard()
+				self.assertEqual(dash["role"], "admin")
+				self.assertEqual(self.shown(dash), FULL_HOME["admin"])
+				self.use_persona("qs")  # a Persona they were given still wins
+				self.assertEqual(self.role(), "qs")
 
 	def test_enabled_persona_takes_precedence(self):
 		self.map_role("director")
 		for slug in ("qs", "custom-persona"):
 			with self.subTest(slug=slug):
 				self.use_persona(slug)
-				self.assertEqual(self.home().resolved, slug)
+				self.assertEqual(self.role(), slug)
+		self.use_persona(None)  # an enabled Persona without a slug still rules out the site map
+		self.assertEqual(self.role(), "site-engineer")
 
 	def test_disabled_persona_gives_way_to_the_site_map(self):
 		self.map_role("director")
 		self.use_persona("qs", enabled=0)
-		self.assertEqual(self.home().resolved, "director")
+		self.assertEqual(self.role(), "director")
 
 	def test_malformed_allowed_roles_fail_closed(self):
 		self.map_role("director")
@@ -382,13 +403,38 @@ class TestHomeRole(HomeCase):
 			with self.subTest(setting=setting):
 				self.conf["buildsuite_allowed_roles"] = setting
 				self.roles[:] = [V2_ROLE]
-				self.assertEqual(self.home().resolved, "site-engineer")
+				self.assertEqual(self.role(), "site-engineer")
 				self.roles.append("System Manager")
-				self.assertEqual(self.home().resolved, "admin")
+				self.assertEqual(self.role(), "admin")
 
 	def test_unknown_mapped_slug_falls_back(self):
 		self.map_role("superuser")
-		self.assertEqual(self.home().resolved, "site-engineer")
+		self.assertEqual(self.role(), "site-engineer")
+
+
+class TestHomeEntry(HomeCase):
+	def test_user_who_may_not_open_the_app_is_refused(self):
+		# A System User of another app who can read every doctype Home counts.
+		self.roles = ["Accounts Manager", "Projects Manager", "System User"]
+		for case in ("no persona", "disabled persona", "malformed allowlist"):
+			with self.subTest(case=case):
+				if case == "disabled persona":
+					self.use_persona("director", enabled=0)
+				if case == "malformed allowlist":
+					self.conf["buildsuite_allowed_roles"] = "Projects Manager"
+				with self.assertRaises(Refused):
+					self.dashboard()
+				self.assertEqual(self.site.queries, [])
+
+	def test_every_way_into_the_app_opens_home(self):
+		self.roles = ["System Manager"]
+		self.assertEqual(self.dashboard()["role"], "admin")
+		self.roles = [V2_ROLE]
+		self.conf["buildsuite_allowed_roles"] = [V2_ROLE]
+		self.assertEqual(self.dashboard()["role"], "site-engineer")
+		self.conf.clear()
+		self.use_persona("custom-persona")
+		self.assertEqual(self.dashboard()["role"], "custom-persona")
 
 
 class TestHomeReadGating(HomeCase):
@@ -526,6 +572,42 @@ class TestHomeReadGating(HomeCase):
 		self.assertEqual(self.shown(dash), ([], []))
 		self.assertIsNone(dash["kpis"]["active_projects"])
 		self.assertIsNone(dash["kpis"]["total_order_book"])
+		self.assertEqual(dash["pending_scos"] + dash["tasks_in_progress"], [])
+		self.assertEqual([q for q in self.site.queries if "project" in q[1]], [])
+
+	def test_no_projects_is_a_real_zero_without_a_query(self):
+		self.site.docs["Project"] = []
+		self.use_persona("director")
+		dash = self.dashboard()
+		for kpi in ("active_projects", "open_tasks", "pending_scos", "total_order_book"):
+			self.assertEqual(dash["kpis"][kpi], 0)
+		self.assertEqual(dash["pending_scos"] + dash["tasks_in_progress"], [])
+		self.assertEqual([q for q in self.site.queries if "project" in q[1]], [])
+		self.site.read.discard("BOQ")
+		self.assertIsNone(self.dashboard()["kpis"]["total_order_book"])
+
+	def test_cash_is_todays_company_currency_balance(self):
+		usd = Row(self.site.docs["Account"][0], name="Bank - USD")
+		cases = {
+			"foreign account": (
+				usd,
+				dict(account=usd.name, balance=100.0, company_balance=370000.0),
+				370000.0,
+			),
+			"entry dated ahead": (None, dict(posting_date="2026-09-01"), 0),
+			"date in the request": (None, None, 0),
+		}
+		self.use_persona("accountant")
+		for case, (account, entry, extra) in cases.items():
+			with self.subTest(case=case):
+				self.site = FakeSite()
+				if account:
+					self.site.docs["Account"].append(account)
+				if entry:
+					self.site.docs["GL Entry"].append(Row(self.site.docs["GL Entry"][0], **entry))
+				else:
+					self.site.form_dict["date"] = "2020-01-01"
+				self.assertEqual(self.tile(self.dashboard(), "Cash & bank"), BANK_BALANCE + extra)
 
 	def test_team_scoped_user_gets_no_figures_from_other_projects(self):
 		self.site.rules = {
@@ -560,7 +642,7 @@ class TestHomeReadGating(HomeCase):
 			return record.owner == USER
 
 		self.site.rules = {"Sales Invoice": own, "Scope Change Order": own, "Petty Cash Request": own}
-		self.site.docs["GL Entry"].append(Row(name="GL-2", account="Bank - A", balance=5.0, project=OTHERS))
+		self.site.docs["GL Entry"].append(Row(self.site.docs["GL Entry"][0], name="GL-2", project=OTHERS))
 		self.site.rules["GL Entry"] = lambda d: d.project != OTHERS
 		self.site.read.discard("Purchase Invoice")
 		self.site.shared = {"Purchase Invoice": {f"Purchase Invoice-{MINE}"}}
@@ -625,6 +707,15 @@ class TestLegacyDashboardFields(HomeCase):
 				self.assertEqual([p["budget"] for p in dash["projects"]], [None, None])
 				self.assertIsNone(dash["kpis"]["total_order_book"])
 				self.assertNowhere(dash, BOQ_AMOUNT, COST_AMOUNT)
+
+	def test_refused_boq_query_is_not_a_project_without_a_boq(self):
+		# The amount is readable but the filter field is not, so Frappe refuses the query itself.
+		self.site.permlevels = {("BOQ", "project"): 2}
+		self.use_persona("director")
+		dash = self.dashboard()
+		self.assertEqual([p["budget"] for p in dash["projects"]], [None, None])
+		self.assertIsNone(dash["kpis"]["total_order_book"])
+		self.assertNowhere(dash, BOQ_AMOUNT, COST_AMOUNT)
 
 	def test_unreadable_estimated_cost_hides_only_the_projects_that_rely_on_it(self):
 		self.site.docs["BOQ"].pop()  # the other project has no BOQ, so its budget is the estimated cost
