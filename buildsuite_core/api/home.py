@@ -6,12 +6,10 @@ fields the denser Desk overview (`/dashboard`) still renders.
 
 One aggregate read. It resolves the logged-in user's role (their Persona) and returns that
 role's four snapshot tiles, a primary CTA, and three alert cards — the same per-role content
-as the prototype's HomeWorkspaceView. The *project* rows go through get_list, so the permission
-query conditions apply (a team-scoped user sees only their own projects; admins/PMs see the
-whole company). Every aggregate metric, by contrast, is an elevated, exception-safe count/sum
-(`_count`/`_sum`) gated by which tiles the role gets — NOT by the caller's doctype permissions.
-Keep it that way: a permission-respecting get_list on a metric doctype hard-throws for any
-persona lacking read on it and 500s the whole landing page (it did, for Task Progress Entry).
+as the prototype's HomeWorkspaceView. The role only picks which figures to show. Every figure is
+read with the caller's own permissions (DocPerm, if_owner, User Permissions, query conditions and
+permlevels), so Home never shows a number they could not open. A figure they may not read is None,
+never 0: its tile or alert is dropped, and no missing grant or doctype can 500 the landing page.
 Single-company for now."""
 
 import json
@@ -20,6 +18,7 @@ from urllib.parse import quote
 import frappe
 from frappe.utils import add_days, date_diff, flt, getdate, nowdate
 
+from buildsuite_core.api.permission import _configured_persona_slug, _user_persona
 from buildsuite_core.utils.project import default_company
 
 _ACTIVE = ("New", "Ongoing", "Delayed")
@@ -36,41 +35,72 @@ _ADMIN_ROLES = ("admin", "bsa")
 # --------------------------------------------------------------------------- #
 # small helpers
 # --------------------------------------------------------------------------- #
-def _count(doctype, filters):
-	"""Company/project-scoped count that never raises (a missing doctype/field → 0)."""
+def _can_read(doctype):
+	"""Whether the caller holds read on the doctype. A missing doctype or a failed check is a no."""
 	try:
-		return frappe.db.count(doctype, filters)
+		return bool(
+			frappe.db.exists("DocType", doctype, cache=True) and frappe.has_permission(doctype, "read")
+		)
 	except Exception:
-		return 0
+		return False
+
+
+def _can_read_field(doctype, fieldname):
+	"""_can_read, plus read at the field's permlevel. get_list silently drops a field above the
+	caller's level, which flt() would then turn into a believable 0."""
+	return _can_read(doctype) and fieldname in frappe.get_meta(doctype).get_permitted_fieldnames()
+
+
+def _rows(doctype, **kwargs):
+	"""get_list, or None when the caller may not read the doctype (or a field it filters on)."""
+	if not _can_read(doctype):
+		return None
+	try:
+		return frappe.get_list(doctype, **kwargs)
+	except frappe.PermissionError:
+		return None
+
+
+def _aggregate(doctype, filters, field):
+	"""One aggregate over the records the caller may read, or None when it isn't theirs to see. It
+	never raises. A project filter lists the caller's readable projects, so it needs read on Project.
+
+	has_permission alone is not enough: it is also True for an if_owner grant, a User Permission or a
+	single shared document, so the query itself must apply the caller's permissions."""
+	if not _can_read(doctype) or ("project" in filters and not _can_read("Project")):
+		return None
+	try:
+		rows = frappe.qb.get_query(doctype, filters=filters, fields=[field], ignore_permissions=False).run(
+			as_dict=True
+		)
+		return rows[0].t or 0
+	except Exception:
+		return None
+
+
+def _count(doctype, filters):
+	return _aggregate(doctype, filters, {"COUNT": "*", "as": "t"})
 
 
 def _sum(doctype, filters, field):
-	"""Company/project-scoped SUM that never raises. Built with the query builder: modern
-	Frappe rejects string SQL functions ("sum(x) as t") in list fields, which silently made
-	every KPI here read 0. Stays elevated (no doctype-permission gating), like _count."""
-	from frappe.query_builder.functions import Sum
-
-	try:
-		table = frappe.qb.DocType(doctype)
-		rows = frappe.qb.get_query(doctype, filters=filters or {}, fields=[Sum(table[field]).as_("t")]).run(
-			as_dict=True
-		)
-		return flt(rows[0].t) if rows and rows[0].t is not None else 0.0
-	except Exception:
-		return 0.0
+	# The dict form, unlike a query builder Sum(), is checked against the field's permlevel.
+	total = _aggregate(doctype, filters, {"SUM": field, "as": "t"})
+	return None if total is None else flt(total)
 
 
 def _current_boq(project_names):
-	if not project_names:
-		return {}
-	rows = frappe.get_all(
+	"""Planned amount of each project's current BOQ, or None when the caller may not read it."""
+	if not _can_read_field("BOQ", "planned_amount"):
+		return None
+	rows = _rows(
 		"BOQ",
 		filters={"project": ["in", project_names]},
 		fields=["project", "status", "planned_amount"],
 		order_by="creation desc",
+		limit_page_length=0,
 	)
 	best = {}
-	for b in rows:
+	for b in rows or []:
 		cur = best.get(b.project)
 		if not cur or _BOQ_RANK.get(b.status, 0) > _BOQ_RANK.get(cur.status, 0):
 			best[b.project] = b
@@ -108,32 +138,46 @@ def _first_assignee(assign):
 
 
 def _resolve_role(user):
-	"""The user's BuildSuite role id (Persona.slug), e.g. 'qs'. Falls back to 'admin' for a
-	System Manager / no persona so they get the org-wide snapshot."""
-	persona = frappe.db.get_value("User", user, "persona") if user else None
-	role = frappe.db.get_value("Persona", persona, "slug") if persona else None
-	if role:
-		return role
-	roles = set(frappe.get_roles(user))
+	"""The user's BuildSuite role id, e.g. 'qs': their enabled Persona's slug, else the site's role map
+	(only a slug Home knows), else 'admin' for a System Manager so they get the org-wide snapshot.
+	It picks tiles only. It assigns no Persona and grants no role."""
+	persona = _user_persona(user) if user else None
+	roles = frappe.get_roles(user)
+	if persona:
+		if persona["slug"]:
+			return persona["slug"]
+	elif (slug := _configured_persona_slug(roles)) in _GREETINGS:
+		return slug
 	if user == "Administrator" or "System Manager" in roles:
 		return "admin"
 	return "site-engineer"
 
 
 def _cash_and_bank(company):
-	from erpnext.accounts.utils import get_balance_on
-
-	total = 0.0
-	for a in frappe.get_all(
+	"""The bank and cash balance, or None unless the caller may read both the accounts and the ledger
+	behind it. A balance that can't be read voids the total: a partial one would pass for the whole."""
+	if not _can_read("GL Entry"):
+		return None
+	accounts = _rows(
 		"Account",
 		filters={"company": company, "is_group": 0, "account_type": ["in", ["Bank", "Cash"]]},
 		pluck="name",
-	):
-		try:
-			total += flt(get_balance_on(account=a, company=company))
-		except Exception:
-			pass
-	return total
+		limit_page_length=0,
+	)
+	if accounts is None:
+		return None
+	try:
+		from erpnext.accounts.utils import get_balance_on
+
+		return sum(
+			(
+				flt(get_balance_on(account=a, company=company, apply_gl_entry_permissions=True))
+				for a in accounts
+			),
+			0.0,
+		)
+	except Exception:
+		return None
 
 
 # --------------------------------------------------------------------------- #
@@ -289,10 +333,11 @@ def get_home_dashboard():
 	# company filter here made an admin's tile under-count vs the very list the tile drills into
 	# (e.g. tasks/stages living under a sibling company were dropped). get_list still applies the
 	# permission query conditions, so a team-scoped user is still limited to their own projects.
-	project_ids = frappe.get_list("Project", pluck="name", limit_page_length=0) or ["__none__"]
+	# Expenses, measurement books and attendance always name a project, so they take this scope too.
+	project_ids = _rows("Project", pluck="name", limit_page_length=0) or ["__none__"]
 	proj_in = {"project": ["in", project_ids]}
 
-	roots = frappe.get_list(
+	roots = _rows(
 		"Project",
 		filters={"company": company, "parent_project": ["in", ["", None]]},
 		fields=[
@@ -310,28 +355,36 @@ def get_home_dashboard():
 		order_by="modified desc",
 		limit_page_length=0,
 	)
+	projects, budgets = [], []
+	active_ct, at_risk = (None, None) if roots is None else (0, 0)
+	roots = roots or []
 	boq = _current_boq([p.name for p in roots])
+	can_read_cost = _can_read_field("Project", "estimated_costing")
 	customers = {p.customer for p in roots if p.customer}
-	cust_names = (
-		dict(
-			frappe.get_all(
-				"Customer",
-				filters={"name": ["in", list(customers)]},
-				fields=["name", "customer_name"],
-				as_list=True,
-			)
+	clients = (
+		_rows(
+			"Customer",
+			filters={"name": ["in", list(customers)]},
+			fields=["name", "customer_name"],
+			limit_page_length=0,
 		)
 		if customers
-		else {}
+		else None
 	)
+	cust_names = {c.name: c.customer_name or c.name for c in clients or []}
 
-	projects, order_book, active_ct, at_risk = [], 0.0, 0, 0
 	for p in roots:
 		if not (p.project_status in _ACTIVE and p.status != "Cancelled"):
 			continue
 		active_ct += 1
-		planned = boq.get(p.name, flt(p.estimated_costing))
-		order_book += flt(planned)
+		# The estimated cost stands in only for a BOQ known not to exist. An unreadable budget is None.
+		if boq is None:
+			planned = None
+		elif p.name in boq:
+			planned = boq[p.name]
+		else:
+			planned = flt(p.estimated_costing) if can_read_cost else None
+		budgets.append(planned)
 		progress = flt(p.percent_complete)
 		expected = _expected_pct(today, p.expected_start_date, p.expected_end_date)
 		if _tone(expected, progress) == "danger":
@@ -341,14 +394,18 @@ def get_home_dashboard():
 				{
 					"id": p.name,
 					"name": p.project_name or p.name,
-					"client": cust_names.get(p.customer, p.customer) or "",
+					"client": cust_names.get(p.customer) if p.customer else "",
 					"status": p.project_status or "New",
 					"progress": round(progress, 1),
-					"budget": flt(planned),
+					"budget": planned,
 					"pm": p.project_manager or "",
 					"tone": _tone(expected, progress),
 				}
 			)
+
+	# One hidden budget hides the order book: a partial total would pass for the whole.
+	hidden = active_ct is None or boq is None or None in budgets
+	order_book = None if hidden else sum(budgets, 0.0)
 
 	# --- common counts (scoped) ---
 	open_tasks = _count("Task", {**proj_in, "status": ["not in", _OPEN_TASK]})
@@ -362,14 +419,15 @@ def get_home_dashboard():
 	stage_pending = _count("Stage Planning", {**proj_in, "workflow_state": "Pending Approval"})
 	pending_scos_ct = _count("Scope Change Order", {**proj_in, "status": "Pending Approval"})
 
-	scos = frappe.get_all(
+	scos = _rows(
 		"Scope Change Order",
 		filters={**proj_in, "status": "Pending Approval"},
 		fields=["name", "title", "impact"],
 		order_by="modified desc",
 		limit=_SCO_LIMIT,
 	)
-	working = frappe.get_all(
+	can_read_impact = _can_read_field("Scope Change Order", "impact")
+	working = _rows(
 		"Task",
 		filters={**proj_in, "status": "Working"},
 		fields=["name", "subject", "progress", "_assign", "owner"],
@@ -383,7 +441,7 @@ def get_home_dashboard():
 			"progress": flt(t.progress),
 			"assignee": _first_assignee(t._assign) or t.owner,
 		}
-		for t in working
+		for t in working or []
 	]
 
 	# --- my-task metrics (field roles) ---
@@ -454,7 +512,7 @@ def get_home_dashboard():
 		f"{stage_pending} awaiting your approval" if stage_pending else "No stages waiting",
 		"check-circle",
 		"/stage-plannings?status=Pending Approval",
-		stage_pending > 0,
+		stage_pending,
 	)
 	sco_alert = _alert(
 		"sco",
@@ -463,7 +521,7 @@ def get_home_dashboard():
 		f"{pending_scos_ct} awaiting approval" if pending_scos_ct else "No scope changes waiting",
 		"refresh-ccw",
 		"/sco",
-		pending_scos_ct > 0,
+		pending_scos_ct,
 	)
 
 	if role in _ADMIN_ROLES:
@@ -489,7 +547,7 @@ def get_home_dashboard():
 				f"{overdue_tasks} past their end date" if overdue_tasks else "Nothing overdue",
 				"refresh-ccw",
 				_open_tasks_link(overdue_before=str(today)),
-				overdue_tasks > 0,
+				overdue_tasks,
 				"danger",
 			),
 		]
@@ -511,7 +569,7 @@ def get_home_dashboard():
 				f"{overdue_recv} invoice(s) past due" if overdue_recv else "No customer invoices past due",
 				"banknote",
 				"/project-finance",
-				overdue_recv > 0,
+				overdue_recv,
 				"danger",
 			),
 		]
@@ -546,7 +604,7 @@ def get_home_dashboard():
 				f"{mrs_pending} request(s) to review" if mrs_pending else "No requests waiting",
 				"procurement",
 				_filtered("/procurement/material-requests", [["docstatus", "=", 0]]),
-				mrs_pending > 0,
+				mrs_pending,
 			),
 			_alert(
 				"overdue-del",
@@ -555,14 +613,14 @@ def get_home_dashboard():
 				f"{overdue_del} PO(s) past required-by" if overdue_del else "Supply is on schedule",
 				"refresh-ccw",
 				"/procurement/purchase-orders",
-				overdue_del > 0,
+				overdue_del,
 				"danger",
 			),
 		]
 	elif role == "accountant":
 		recv, pay, overdue_recv = finance()
 		cash = _cash_and_bank(company)
-		to_verify = _count("Expense Entry", {"company": company, "docstatus": 0})
+		to_verify = _count("Expense Entry", {**proj_in, "company": company, "docstatus": 0})
 		petty = _count("Petty Cash Request", {"company": company, "status": "Requested"})
 		snapshot = [
 			_tile("Cash & bank", cash, "wallet", "brand", "currency"),
@@ -578,7 +636,7 @@ def get_home_dashboard():
 				f"{to_verify} draft expense(s) to submit" if to_verify else "Verification queue is clear",
 				"file-text",
 				"/project-finance/expenses",
-				to_verify > 0,
+				to_verify,
 				"danger",
 			),
 			_alert(
@@ -588,7 +646,7 @@ def get_home_dashboard():
 				f"{petty} request(s) to disburse" if petty else "No requests waiting",
 				"wallet",
 				"/project-finance/petty-cash",
-				petty > 0,
+				petty,
 			),
 			_alert(
 				"recv",
@@ -597,7 +655,7 @@ def get_home_dashboard():
 				f"{overdue_recv} invoice(s) past due" if overdue_recv else "No customer invoices past due",
 				"banknote",
 				"/project-finance",
-				overdue_recv > 0,
+				overdue_recv,
 				"danger",
 			),
 		]
@@ -619,7 +677,7 @@ def get_home_dashboard():
 				f"{draft_boqs} open" if draft_boqs else "No drafts in flight",
 				"file-text",
 				"/boq",
-				draft_boqs > 0,
+				draft_boqs,
 				"info",
 			),
 			_alert(
@@ -629,7 +687,7 @@ def get_home_dashboard():
 				f"{templates} configured",
 				"layout-grid",
 				"/estimation",
-				templates > 0,
+				templates,
 				"info",
 			),
 			_alert(
@@ -639,13 +697,13 @@ def get_home_dashboard():
 				f"{assemblies} in the library",
 				"chart-bar",
 				"/assembly",
-				assemblies > 0,
+				assemblies,
 				"info",
 			),
 		]
 	elif role == "qs":
 		draft_boqs, approved_boqs = boqs()
-		mbs = _count("Measurement Book", {"company": company, "status": "Draft"})
+		mbs = _count("Measurement Book", {**proj_in, "company": company, "status": "Draft"})
 		snapshot = [
 			_tile("Draft BOQs", draft_boqs, "file-text", "warning"),
 			_tile("Approved BOQs", approved_boqs, "check-circle", "success"),
@@ -660,7 +718,7 @@ def get_home_dashboard():
 				f"{mbs} awaiting certification" if mbs else "No draft measurement books",
 				"clipboard-list",
 				"/measurement-books",
-				mbs > 0,
+				mbs,
 				"danger",
 			),
 			_alert(
@@ -670,7 +728,7 @@ def get_home_dashboard():
 				f"{draft_boqs} open" if draft_boqs else "No drafts in flight",
 				"file-text",
 				"/boq",
-				draft_boqs > 0,
+				draft_boqs,
 				"info",
 			),
 			sco_alert,
@@ -691,7 +749,7 @@ def get_home_dashboard():
 				f"{overdue_del} PO(s) past required-by" if overdue_del else "Supply is on schedule",
 				"refresh-ccw",
 				"/procurement/purchase-orders",
-				overdue_del > 0,
+				overdue_del,
 				"danger",
 			),
 			_alert(
@@ -701,7 +759,7 @@ def get_home_dashboard():
 				f"{mrs_pending} request(s) to review" if mrs_pending else "No requests waiting",
 				"clipboard-list",
 				"/procurement/material-requests",
-				mrs_pending > 0,
+				mrs_pending,
 			),
 			_alert(
 				"on-order",
@@ -710,7 +768,7 @@ def get_home_dashboard():
 				f"{on_order_ct} PO(s) awaiting delivery" if on_order_ct else "Nothing on order",
 				"procurement",
 				"/procurement/purchase-orders",
-				on_order_ct > 0,
+				on_order_ct,
 				"info",
 			),
 		]
@@ -730,7 +788,7 @@ def get_home_dashboard():
 				f"{overdue_del} PO(s) past required-by" if overdue_del else "Nothing overdue on the way",
 				"refresh-ccw",
 				"/procurement/purchase-orders",
-				overdue_del > 0,
+				overdue_del,
 				"danger",
 			),
 			_alert(
@@ -740,7 +798,7 @@ def get_home_dashboard():
 				f"{on_order_ct} awaiting receipt" if on_order_ct else "No open deliveries",
 				"procurement",
 				"/procurement/purchase-orders",
-				on_order_ct > 0,
+				on_order_ct,
 			),
 			_alert(
 				"received",
@@ -749,13 +807,13 @@ def get_home_dashboard():
 				f"{received_week} receipt(s) booked" if received_week else "Nothing received yet",
 				"stock",
 				"/procurement/receipts",
-				received_week > 0,
+				received_week,
 				"success",
 			),
 		]
 	elif role == "foreman":
 		att_today = _count(
-			"Field Attendance", {"company": company, "date": str(today), "docstatus": ["<", 2]}
+			"Field Attendance", {**proj_in, "company": company, "date": str(today), "docstatus": ["<", 2]}
 		)
 		snapshot = [
 			_tile("Attendance today", att_today, "users", "success" if att_today else "warning"),
@@ -776,7 +834,7 @@ def get_home_dashboard():
 				f"{att_today} sheet(s) marked" if att_today else "Not marked yet — mark it before noon",
 				"users",
 				"/workforce",
-				att_today > 0,
+				att_today,
 				"success",
 			),
 			_alert(
@@ -786,7 +844,7 @@ def get_home_dashboard():
 				f"{my_overdue} past their end date" if my_overdue else "On track — nothing past due",
 				"refresh-ccw",
 				"/tasks",
-				my_overdue > 0,
+				my_overdue,
 				"danger",
 			),
 			_alert(
@@ -796,18 +854,21 @@ def get_home_dashboard():
 				f"{my_progress_today} filed today" if my_progress_today else "No entries filed yet",
 				"file-text",
 				"/progress-entries",
-				my_progress_today > 0,
+				my_progress_today,
 				"success",
 			),
 		]
 	elif role == "hr-manager":
-		att_week = _count("Field Attendance", {"company": company, "docstatus": 1, "date": [">=", week_ago]})
-		ot_hours = _sum("Overtime Attendance Register", {"company": company}, "overtime_hours")
+		att_week = _count(
+			"Field Attendance", {**proj_in, "company": company, "docstatus": 1, "date": [">=", week_ago]}
+		)
+		ot_hours = _sum("Overtime Attendance Register", {**proj_in, "company": company}, "overtime_hours")
+		ot_total = None if ot_hours is None else round(ot_hours)
 		workers = _count("Employee", {"status": "Active"})
 		snapshot = [
 			_tile("Active workers", workers, "users", "brand"),
 			_tile("Attendance this week", att_week, "check-circle", "success" if att_week else "muted"),
-			_tile("Overtime (hrs) this week", round(ot_hours), "calendar", "info"),
+			_tile("Overtime (hrs) this week", ot_total, "calendar", "info"),
 			_tile("Active projects", active_ct, "building-2"),
 		]
 		alerts = [
@@ -818,17 +879,17 @@ def get_home_dashboard():
 				f"{att_week} sheet(s) submitted" if att_week else "No sheets submitted yet",
 				"check-circle",
 				"/workforce",
-				att_week > 0,
+				att_week,
 				"success",
 			),
 			_alert(
 				"ot",
 				"Overtime this week",
-				round(ot_hours),
-				f"{round(ot_hours)} hrs across the crews" if ot_hours else "No overtime recorded",
+				ot_total,
+				f"{ot_total} hrs across the crews" if ot_hours else "No overtime recorded",
 				"calendar",
 				"/workforce",
-				ot_hours > 0,
+				ot_hours,
 			),
 			_alert(
 				"workers",
@@ -837,7 +898,7 @@ def get_home_dashboard():
 				f"{workers} on the books",
 				"users",
 				"/workforce",
-				workers > 0,
+				workers,
 				"info",
 			),
 		]
@@ -862,7 +923,7 @@ def get_home_dashboard():
 				f"{my_overdue} past their end date" if my_overdue else "On track — nothing past due",
 				"refresh-ccw",
 				"/tasks",
-				my_overdue > 0,
+				my_overdue,
 				"danger",
 			),
 			_alert(
@@ -872,7 +933,7 @@ def get_home_dashboard():
 				f"{overdue_del} PO(s) past required-by" if overdue_del else "Nothing overdue on the way",
 				"procurement",
 				"/procurement/purchase-orders",
-				overdue_del > 0,
+				overdue_del,
 			),
 			_alert(
 				"progress",
@@ -881,7 +942,7 @@ def get_home_dashboard():
 				f"{my_progress_today} filed today" if my_progress_today else "No entries filed yet",
 				"file-text",
 				"/progress-entries",
-				my_progress_today > 0,
+				my_progress_today,
 				"success",
 			),
 		]
@@ -892,9 +953,9 @@ def get_home_dashboard():
 	return {
 		"role": role,
 		"greeting_sub": _GREETINGS.get(role, "Here is a snapshot of your work today."),
-		"snapshot": snapshot,
+		"snapshot": [t for t in snapshot if t["value"] is not None],
 		"cta": cta,
-		"alerts": alerts,
+		"alerts": [a for a in alerts if a["value"] is not None],
 		# --- legacy fields still rendered by DashboardView (/dashboard) ---
 		"kpis": {
 			"active_projects": active_ct,
@@ -906,6 +967,9 @@ def get_home_dashboard():
 			"total_order_book": order_book,
 		},
 		"projects": projects,
-		"pending_scos": [{"id": s.name, "title": s.title or s.name, "impact": flt(s.impact)} for s in scos],
+		"pending_scos": [
+			{"id": s.name, "title": s.title or s.name, "impact": flt(s.impact) if can_read_impact else None}
+			for s in scos or []
+		],
 		"tasks_in_progress": tasks_in_progress,
 	}
