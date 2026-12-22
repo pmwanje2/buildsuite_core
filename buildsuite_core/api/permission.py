@@ -13,6 +13,25 @@ def has_app_permission() -> bool:
 	return _has_app_permission(log_denial=True)
 
 
+def _configured_allowed_roles() -> set[str]:
+	"""Reject the whole site allowlist if any entry is malformed."""
+	roles = frappe.conf.get("buildsuite_allowed_roles")
+	if not isinstance(roles, (list, tuple, set)) or not all(isinstance(r, str) and r.strip() for r in roles):
+		return set()
+	return {r.strip() for r in roles}
+
+
+def _configured_persona_slug(roles: list[str]) -> str | None:
+	"""Navigation only. The first matching site mapping wins."""
+	mapping = frappe.conf.get("buildsuite_role_persona_slug_map")
+	if isinstance(mapping, dict):
+		held = _configured_allowed_roles().intersection(roles)
+		for role, slug in mapping.items():
+			if role in held and isinstance(slug, str) and slug.strip():
+				return slug.strip()
+	return None
+
+
 def _user_persona(user: str) -> dict | None:
 	"""The user's enabled Persona as {name, slug}, or None. Being given a persona is what makes
 	someone a BuildSuite user, whichever roles it carries — a persona an admin builds from custom
@@ -31,7 +50,7 @@ def _has_app_permission(log_denial: bool = True) -> bool:
 		return False
 
 	roles = set(frappe.get_roles())
-	if roles.intersection(ALLOWED_ROLES):
+	if roles.intersection(ALLOWED_ROLES | _configured_allowed_roles()):
 		return True
 	if _user_persona(frappe.session.user):
 		return True
@@ -70,18 +89,16 @@ def get_access_context():
 	allowed = _has_app_permission(log_denial=False)
 	reason = "ok" if allowed else "missing_role"
 
-	# Persona (User.persona, a Link to the Persona master) is the single source of truth for the
-	# user's BuildSuite role; the frontend uses it to set the active persona on load. The slug is
-	# the persona's stable id — the SPA's key for a persona an admin created, which it can't know.
-	persona = frappe.db.get_value("User", user, "persona")
-	persona_slug = frappe.db.get_value("Persona", persona, "slug") if persona else None
+	# An enabled Persona takes precedence. The site hint never assigns a Persona or roles.
+	persona = _user_persona(user)
+	persona_slug = persona["slug"] if persona else _configured_persona_slug(roles)
 
 	return frappe._dict(
 		{
 			"allowed": allowed,
 			"user": user,
 			"roles": roles,
-			"persona": persona,
+			"persona": persona["name"] if persona else None,
 			"persona_slug": persona_slug,
 			# Backend-derived UI gating caps, folded into the boot probe so the SPA needs
 			# no extra round trip. Empty for a user who can't open the app anyway.

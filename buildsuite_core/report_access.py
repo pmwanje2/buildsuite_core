@@ -23,6 +23,8 @@ runs them). Seeded create-if-missing so an admin's later role edits survive migr
 import frappe
 from frappe import _
 
+from buildsuite_core.api.permission import ALLOWED_ROLES, _configured_allowed_roles, _user_persona
+
 # Anchor Report records are namespaced so they never collide with an ERPNext/standard report of
 # the same title (e.g. ERPNext ships a "Purchase Register" Script Report with its own roles). The
 # name is backend-only — tiles and the Vue views keep their clean labels.
@@ -303,20 +305,40 @@ def reset_report_roles_to_matrix():
 	return changed
 
 
+def _site_only_roles() -> set[str]:
+	"""Require an explicit anchor grant when only the site allowlist admits this user."""
+	configured = _configured_allowed_roles()
+	if not configured:
+		return set()
+	roles = set(frappe.get_roles())
+	held = roles & configured
+	if not held or roles & ALLOWED_ROLES or _user_persona(frappe.session.user):
+		return set()
+	return held
+
+
 def is_route_permitted(route):
-	"""Whether the current user may open a custom report route — its anchor Report grants a role
-	they hold. Routes with no anchor (not a gated report) return True."""
+	"""Whether the current user may open a custom report route."""
+	return _is_route_permitted(route, _site_only_roles())
+
+
+def _is_route_permitted(route, required_roles):
 	name = ROUTE_TO_REPORT.get(route)
 	if not name:
 		return True
 	if not frappe.db.exists("Report", name):
-		return True  # anchor not seeded yet — don't lock the report out
-	return bool(frappe.get_cached_doc("Report", name).is_permitted())
+		return not required_roles  # preserve the pre-seeding fallback for legacy users
+	report = frappe.get_cached_doc("Report", name)
+	# Frappe permits an empty role table. Site-only app access needs a positive grant.
+	if required_roles and not any(row.role in required_roles for row in report.roles):
+		return False
+	return bool(report.is_permitted())
 
 
 def permitted_report_routes():
 	"""The custom report routes the current user may open — for the SPA route guard + tiles."""
-	return [route for route in ROUTE_TO_REPORT if is_route_permitted(route)]
+	required_roles = _site_only_roles()
+	return [route for route in ROUTE_TO_REPORT if _is_route_permitted(route, required_roles)]
 
 
 # --------------------------------------------------------------------------- #
@@ -348,9 +370,8 @@ def _workspace_label(slug):
 
 
 def _grantable_roles(report_name):
-	"""(grantable role set, resolved?) — roles that may hold this report: admins plus everyone who
-	can see a workspace it's tiled in. `resolved` is False when the report isn't tiled anywhere, or
-	no workspace resolves in the registry (so callers can choose not to constrain)."""
+	"""Allow admins, visible workspace roles and configured roles already on this Report.
+	Without a resolved workspace, callers can choose to leave the report unconstrained."""
 	slugs = _report_workspaces(report_name)
 	visible, resolved = set(_ADMIN_ROLES), False
 	for slug in slugs:
@@ -358,6 +379,15 @@ def _grantable_roles(report_name):
 		if wr:
 			resolved = True
 			visible |= wr
+	# Preserve explicit site grants on this Report without making them grantable everywhere.
+	configured = _configured_allowed_roles()
+	if resolved and configured:
+		granted = frappe.get_all(
+			"Has Role",
+			filters={"parenttype": "Report", "parentfield": "roles", "parent": report_name},
+			pluck="role",
+		)
+		visible |= configured.intersection(granted)
 	return visible, resolved, slugs
 
 
