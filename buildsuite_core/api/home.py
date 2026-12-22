@@ -16,9 +16,10 @@ import json
 from urllib.parse import quote
 
 import frappe
+from frappe import _
 from frappe.utils import add_days, date_diff, flt, getdate, nowdate
 
-from buildsuite_core.api.permission import _configured_persona_slug, _user_persona
+from buildsuite_core.api.permission import _configured_persona_slug, _has_app_permission, _user_persona
 from buildsuite_core.utils.project import default_company
 
 _ACTIVE = ("New", "Ongoing", "Delayed")
@@ -63,12 +64,15 @@ def _rows(doctype, **kwargs):
 
 def _aggregate(doctype, filters, field):
 	"""One aggregate over the records the caller may read, or None when it isn't theirs to see. It
-	never raises. A project filter lists the caller's readable projects, so it needs read on Project.
+	never raises. A project filter lists the caller's readable projects: None when they may not read
+	Project, and empty when there is nothing to count.
 
 	has_permission alone is not enough: it is also True for an if_owner grant, a User Permission or a
 	single shared document, so the query itself must apply the caller's permissions."""
-	if not _can_read(doctype) or ("project" in filters and not _can_read("Project")):
+	if not _can_read(doctype):
 		return None
+	if "project" in filters and not filters["project"][1]:
+		return None if filters["project"][1] is None else 0
 	try:
 		rows = frappe.qb.get_query(doctype, filters=filters, fields=[field], ignore_permissions=False).run(
 			as_dict=True
@@ -92,6 +96,8 @@ def _current_boq(project_names):
 	"""Planned amount of each project's current BOQ, or None when the caller may not read it."""
 	if not _can_read_field("BOQ", "planned_amount"):
 		return None
+	if not project_names:
+		return {}
 	rows = _rows(
 		"BOQ",
 		filters={"project": ["in", project_names]},
@@ -99,8 +105,10 @@ def _current_boq(project_names):
 		order_by="creation desc",
 		limit_page_length=0,
 	)
+	if rows is None:
+		return None
 	best = {}
-	for b in rows or []:
+	for b in rows:
 		cur = best.get(b.project)
 		if not cur or _BOQ_RANK.get(b.status, 0) > _BOQ_RANK.get(cur.status, 0):
 			best[b.project] = b
@@ -138,24 +146,24 @@ def _first_assignee(assign):
 
 
 def _resolve_role(user):
-	"""The user's BuildSuite role id, e.g. 'qs': their enabled Persona's slug, else the site's role map
-	(only a slug Home knows), else 'admin' for a System Manager so they get the org-wide snapshot.
-	It picks tiles only. It assigns no Persona and grants no role."""
+	"""The user's BuildSuite role id, e.g. 'qs': their enabled Persona's slug, else 'admin' for
+	Administrator and System Manager so they get the org-wide snapshot, else the site's role map (only
+	a slug Home knows). It picks tiles only. It assigns no Persona and grants no role."""
 	persona = _user_persona(user) if user else None
+	if persona and persona["slug"]:
+		return persona["slug"]
 	roles = frappe.get_roles(user)
-	if persona:
-		if persona["slug"]:
-			return persona["slug"]
-	elif (slug := _configured_persona_slug(roles)) in _GREETINGS:
-		return slug
+	# Ahead of the site map: Administrator holds every role, so it would match any mapped one.
 	if user == "Administrator" or "System Manager" in roles:
 		return "admin"
-	return "site-engineer"
+	slug = None if persona else _configured_persona_slug(roles)
+	return slug if slug in _GREETINGS else "site-engineer"
 
 
 def _cash_and_bank(company):
-	"""The bank and cash balance, or None unless the caller may read both the accounts and the ledger
-	behind it. A balance that can't be read voids the total: a partial one would pass for the whole."""
+	"""Today's bank and cash balance in company currency, or None unless the caller may read both the
+	accounts and the ledger behind it. A balance that can't be read voids the total: a partial one would
+	pass for the whole."""
 	if not _can_read("GL Entry"):
 		return None
 	accounts = _rows(
@@ -169,13 +177,18 @@ def _cash_and_bank(company):
 	try:
 		from erpnext.accounts.utils import get_balance_on
 
-		return sum(
-			(
-				flt(get_balance_on(account=a, company=company, apply_gl_entry_permissions=True))
-				for a in accounts
-			),
-			0.0,
-		)
+		total = 0.0
+		for a in accounts:
+			total += flt(
+				get_balance_on(
+					account=a,
+					date=nowdate(),  # left out, ERPNext takes it from the request
+					company=company,
+					in_account_currency=False,
+					apply_gl_entry_permissions=True,
+				)
+			)
+		return total
 	except Exception:
 		return None
 
@@ -321,6 +334,9 @@ _CTAS = {
 
 @frappe.whitelist()
 def get_home_dashboard():
+	if not _has_app_permission(log_denial=False):
+		frappe.throw(_("You are not permitted to open BuildSuite Core."), frappe.PermissionError)
+
 	user = frappe.session.user
 	company = default_company()
 	role = _resolve_role(user)
@@ -334,7 +350,7 @@ def get_home_dashboard():
 	# (e.g. tasks/stages living under a sibling company were dropped). get_list still applies the
 	# permission query conditions, so a team-scoped user is still limited to their own projects.
 	# Expenses, measurement books and attendance always name a project, so they take this scope too.
-	project_ids = _rows("Project", pluck="name", limit_page_length=0) or ["__none__"]
+	project_ids = _rows("Project", pluck="name", limit_page_length=0)
 	proj_in = {"project": ["in", project_ids]}
 
 	roots = _rows(
@@ -377,7 +393,8 @@ def get_home_dashboard():
 		if not (p.project_status in _ACTIVE and p.status != "Cancelled"):
 			continue
 		active_ct += 1
-		# The estimated cost stands in only for a BOQ known not to exist. An unreadable budget is None.
+		# The estimated cost stands in when the caller sees no BOQ. Without read on BOQs, or on the
+		# estimated cost itself, the budget is None.
 		if boq is None:
 			planned = None
 		elif p.name in boq:
@@ -419,7 +436,7 @@ def get_home_dashboard():
 	stage_pending = _count("Stage Planning", {**proj_in, "workflow_state": "Pending Approval"})
 	pending_scos_ct = _count("Scope Change Order", {**proj_in, "status": "Pending Approval"})
 
-	scos = _rows(
+	scos = project_ids and _rows(  # no readable project, nothing to list
 		"Scope Change Order",
 		filters={**proj_in, "status": "Pending Approval"},
 		fields=["name", "title", "impact"],
@@ -427,7 +444,7 @@ def get_home_dashboard():
 		limit=_SCO_LIMIT,
 	)
 	can_read_impact = _can_read_field("Scope Change Order", "impact")
-	working = _rows(
+	working = project_ids and _rows(
 		"Task",
 		filters={**proj_in, "status": "Working"},
 		fields=["name", "subject", "progress", "_assign", "owner"],
