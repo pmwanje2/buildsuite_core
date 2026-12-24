@@ -6,7 +6,7 @@ ship. What such a user then sees is decided by the DocPerms of their roles, not 
 
 import frappe
 
-from buildsuite_core.api.permission import _has_app_permission, get_access_context
+from buildsuite_core.api.permission import get_access_context, has_app_permission
 from buildsuite_core.tests.base import BuildSuiteTestCase
 
 # An ERPNext role that is not one of BuildSuite's (BUILDSUITE_ROLES).
@@ -40,7 +40,7 @@ class TestAppAccess(BuildSuiteTestCase):
 	def _allowed(self, user):
 		frappe.set_user(user)
 		try:
-			return _has_app_permission(log_denial=False)
+			return has_app_permission()
 		finally:
 			frappe.set_user("Administrator")
 

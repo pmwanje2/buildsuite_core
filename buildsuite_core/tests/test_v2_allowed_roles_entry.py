@@ -48,6 +48,20 @@ class TestAllowedRolesEntry(unittest.TestCase):
 		self.reports = load_module("buildsuite_core.report_access", "report_access.py")
 		self.reports.ROUTE_TO_REPORT = {}
 
+	def load_page(self):
+		"""The /core page controller, with the boot helpers it only needs after the access check."""
+
+		def throw(message, exception=RuntimeError):
+			raise exception(message)
+
+		self.frappe.PermissionError = type("PermissionError", (Exception,), {})
+		self.frappe.throw = throw
+		self.frappe._ = lambda message, args=(): message.format(*args)
+		boot = Mock()
+		helpers = ("frappe.translate", "frappe.utils", "frappe.utils.jinja_globals", "buildsuite_core.sdk")
+		self.enterContext(patch.dict(sys.modules, dict.fromkeys(helpers, boot)))
+		return load_module("buildsuite_core.www.core", "www/core.py")
+
 	def test_configured_entry_without_persona(self):
 		for setting in ([ROLE], (f" {ROLE} ",), {ROLE}):
 			with self.subTest(setting=setting):
@@ -87,26 +101,96 @@ class TestAllowedRolesEntry(unittest.TestCase):
 		)
 		self.assertEqual(self.permission.get_access_context().persona_slug, "qs")
 		self.roles.clear()
-		self.assertFalse(self.permission._has_app_permission(log_denial=False))
+		self.assertFalse(self.permission.has_app_permission())
 
-	def test_unrelated_role_denied_and_logged_only_on_explicit_check(self):
+	def test_unrelated_role_is_refused_without_an_error_log(self):
 		self.roles[:] = [OTHER]
 		self.conf["buildsuite_role_persona_slug_map"] = {OTHER: "pm"}
 		context = self.permission.get_access_context()
 		self.assertFalse(context.allowed)
+		self.assertEqual(context.reason, "missing_role")
 		self.assertIsNone(context.persona_slug)
+		self.assertIs(self.permission.has_app_permission(), False)
 		self.frappe.log_error.assert_not_called()
-		self.assertFalse(self.permission.has_app_permission())
-		self.frappe.log_error.assert_called_once()
-		self.assertIn(self.frappe.session.user, self.frappe.log_error.call_args.kwargs["message"])
+
+	def test_refused_app_tiles_are_hidden_without_an_error_log(self):
+		tiles = load_module("buildsuite_core.hooks", "hooks.py").add_to_apps_screen
+		self.assertEqual([tile["name"] for tile in tiles], ["buildsuite_core", "buildsuite_todo"])
+		for roles, shown in (([OTHER], False), ([ROLE], True)):
+			self.roles[:] = roles
+			for tile in tiles:
+				with self.subTest(tile=tile["name"], roles=roles):
+					module, function = tile["has_permission"].rsplit(".", 1)
+					self.assertIs(getattr(sys.modules[module], function)(), shown)
+		self.frappe.log_error.assert_not_called()
+
+	def test_refused_page_raises_permission_error_without_an_error_log(self):
+		page = self.load_page()
+		self.conf["developer_mode"] = 1
+		self.roles[:] = [OTHER]
+		for answer in (page.get_context, page.get_context_for_dev):
+			with self.subTest(answer=answer.__name__):
+				with self.assertRaises(self.frappe.PermissionError) as refusal:
+					answer()
+				self.assertEqual(
+					str(refusal.exception), "You do not have permission to access BuildSuite Core"
+				)
+		self.frappe.log_error.assert_not_called()
+
+	def load_desk(self):
+		"""Ask for the apps as Frappe does on a desk page load: `frappe.boot.get_app_data` asks for
+		the first tile, `frappe.apps.get_apps` for each tile, and get_apps logs what a check raises."""
+		tiles = load_module("buildsuite_core.hooks", "hooks.py").add_to_apps_screen
+
+		def allowed(tile):
+			module, function = tile["has_permission"].rsplit(".", 1)
+			return getattr(sys.modules[module], function)()
+
+		shown = []
+		for tile in tiles:
+			try:
+				if allowed(tile):
+					shown.append(tile["name"])
+			except Exception:
+				self.frappe.log_error(f"Failed to call has_permission hook for {tile['name']}")
+		return shown, lambda: allowed(tiles[0])
+
+	def test_page_load_by_an_unrelated_user_writes_no_error_log(self):
+		for roles in ([], ["Desk User"], ["Accounts User", "Sales User"]):
+			with self.subTest(roles=roles):
+				self.roles[:] = roles
+				shown, boot_check = self.load_desk()
+				self.assertEqual(shown, [])
+				self.assertIs(boot_check(), False)
+				self.frappe.log_error.assert_not_called()
+
+	def test_a_real_error_on_page_load_is_still_logged(self):
+		self.frappe.get_roles = Mock(side_effect=RuntimeError("database gone"))
+		shown, _boot_check = self.load_desk()
+		self.assertEqual(shown, [])
+		self.assertEqual(
+			[call.args[0] for call in self.frappe.log_error.call_args_list],
+			[
+				"Failed to call has_permission hook for buildsuite_core",
+				"Failed to call has_permission hook for buildsuite_todo",
+			],
+		)
+
+	def test_a_real_failure_is_not_turned_into_a_refusal(self):
+		# The app list logs it. For the page itself, Frappe's website renderer shows an error page.
+		self.frappe.get_roles = Mock(side_effect=RuntimeError("database gone"))
+		page = self.load_page()
+		for answer in (self.permission.has_app_permission, page.get_context):
+			with self.subTest(answer=answer.__name__), self.assertRaisesRegex(RuntimeError, "database gone"):
+				answer()
 
 	def test_malformed_or_absent_roles_fail_closed(self):
 		self.conf.clear()
-		self.assertFalse(self.permission._has_app_permission(log_denial=False))
+		self.assertFalse(self.permission.has_app_permission())
 		for setting in (None, ROLE, {ROLE: True}, 1, [], [ROLE, 1], [ROLE, " "]):
 			with self.subTest(setting=setting):
 				self.conf["buildsuite_allowed_roles"] = setting
-				self.assertFalse(self.permission._has_app_permission(log_denial=False))
+				self.assertFalse(self.permission.has_app_permission())
 
 	def test_guest_always_denied(self):
 		self.frappe.session.user = "Guest"
