@@ -42,7 +42,7 @@ def _user_persona(user: str) -> dict | None:
 
 def has_app_permission() -> bool:
 	"""Whether to show the app tiles and serve the page. The app list asks this for every user, so
-	"no" is an ordinary answer and is not logged. Errors are raised for the caller to log."""
+	"no" is an ordinary answer and is not logged. Errors are not caught here."""
 	if frappe.session.user == "Guest":
 		return False
 

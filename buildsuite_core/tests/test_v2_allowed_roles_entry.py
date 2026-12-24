@@ -137,8 +137,47 @@ class TestAllowedRolesEntry(unittest.TestCase):
 				)
 		self.frappe.log_error.assert_not_called()
 
+	def load_desk(self):
+		"""Ask for the apps as Frappe does on a desk page load: `frappe.boot.get_app_data` asks for
+		the first tile, `frappe.apps.get_apps` for each tile, and get_apps logs what a check raises."""
+		tiles = load_module("buildsuite_core.hooks", "hooks.py").add_to_apps_screen
+
+		def allowed(tile):
+			module, function = tile["has_permission"].rsplit(".", 1)
+			return getattr(sys.modules[module], function)()
+
+		shown = []
+		for tile in tiles:
+			try:
+				if allowed(tile):
+					shown.append(tile["name"])
+			except Exception:
+				self.frappe.log_error(f"Failed to call has_permission hook for {tile['name']}")
+		return shown, lambda: allowed(tiles[0])
+
+	def test_page_load_by_an_unrelated_user_writes_no_error_log(self):
+		for roles in ([], ["Desk User"], ["Accounts User", "Sales User"]):
+			with self.subTest(roles=roles):
+				self.roles[:] = roles
+				shown, boot_check = self.load_desk()
+				self.assertEqual(shown, [])
+				self.assertIs(boot_check(), False)
+				self.frappe.log_error.assert_not_called()
+
+	def test_a_real_error_on_page_load_is_still_logged(self):
+		self.frappe.get_roles = Mock(side_effect=RuntimeError("database gone"))
+		shown, _boot_check = self.load_desk()
+		self.assertEqual(shown, [])
+		self.assertEqual(
+			[call.args[0] for call in self.frappe.log_error.call_args_list],
+			[
+				"Failed to call has_permission hook for buildsuite_core",
+				"Failed to call has_permission hook for buildsuite_todo",
+			],
+		)
+
 	def test_a_real_failure_is_not_turned_into_a_refusal(self):
-		# The caller (app list or website renderer) logs whatever is raised here.
+		# The app list logs it. For the page itself, Frappe's website renderer shows an error page.
 		self.frappe.get_roles = Mock(side_effect=RuntimeError("database gone"))
 		page = self.load_page()
 		for answer in (self.permission.has_app_permission, page.get_context):
