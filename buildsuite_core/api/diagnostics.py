@@ -97,9 +97,9 @@ def _apps_screen():
 
 	# The app-permission gate the launcher entry is filtered by (has_permission in the hook).
 	try:
-		from buildsuite_core.api.permission import _has_app_permission
+		from buildsuite_core.api.permission import has_app_permission
 
-		out["has_app_permission"] = _has_app_permission(log_denial=False)
+		out["has_app_permission"] = has_app_permission()
 	except Exception as e:  # broad on purpose: a diagnostic must not raise
 		out["has_app_permission"] = f"{type(e).__name__}: {e}"
 	return out

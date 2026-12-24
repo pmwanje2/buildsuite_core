@@ -1,5 +1,4 @@
 import frappe
-from frappe import _
 
 from buildsuite_core.permissions.resource_map import RESOURCE_DOCTYPES
 from buildsuite_core.permissions.setup import BUILDSUITE_ROLES
@@ -7,10 +6,6 @@ from buildsuite_core.permissions.setup import BUILDSUITE_ROLES
 # Roles permitted to open the BuildSuite Core app. System Manager is always allowed;
 # the BuildSuite personas are sourced from the permission seed to avoid drift.
 ALLOWED_ROLES = {"System Manager", *BUILDSUITE_ROLES}
-
-
-def has_app_permission() -> bool:
-	return _has_app_permission(log_denial=True)
 
 
 def _configured_allowed_roles() -> set[str]:
@@ -45,7 +40,9 @@ def _user_persona(user: str) -> dict | None:
 	return {"name": row.name, "slug": row.slug}
 
 
-def _has_app_permission(log_denial: bool = True) -> bool:
+def has_app_permission() -> bool:
+	"""Whether to show the app tiles and serve the page. The app list asks this for every user, so
+	"no" is an ordinary answer and is not logged. Errors are raised for the caller to log."""
 	if frappe.session.user == "Guest":
 		return False
 
@@ -55,14 +52,6 @@ def _has_app_permission(log_denial: bool = True) -> bool:
 	if _user_persona(frappe.session.user):
 		return True
 
-	if log_denial:
-		frappe.log_error(
-			title="BuildSuite Core access denied",
-			message=_(
-				"User {0} attempted to access BuildSuite Core without an allowed role.",
-				[frappe.session.user],
-			),
-		)
 	return False
 
 
@@ -86,7 +75,7 @@ def get_access_context():
 		)
 
 	roles = list(frappe.get_roles())
-	allowed = _has_app_permission(log_denial=False)
+	allowed = has_app_permission()
 	reason = "ok" if allowed else "missing_role"
 
 	# An enabled Persona takes precedence. The site hint never assigns a Persona or roles.
@@ -178,6 +167,6 @@ def _scope(perms: dict, ifo: dict, ptype: str) -> str:
 def get_resource_permissions():
 	"""Standalone accessor for the derived resource caps (also embedded in
 	``get_access_context``). UI gating only; server-side enforcement is unchanged."""
-	if not _has_app_permission(log_denial=False):
+	if not has_app_permission():
 		return {}
 	return _resource_permissions()
