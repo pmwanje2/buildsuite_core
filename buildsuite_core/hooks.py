@@ -227,9 +227,10 @@ doc_events = {
 		"before_insert": "buildsuite_core.utils.beneficiary_owner.stamp_raised_by",
 		"after_insert": "buildsuite_core.utils.beneficiary_owner.reassign_owner_to_beneficiary",
 	},
-	# ERPNext auto-creates a self-service User Permission (own Employee only) when a user is linked
-	# to their Employee. For a roster-managing persona that wrongly hides every OTHER employee
-	# (empty field-employee list, 403 on any other worker) — drop it so access matches the matrix.
+	# ERPNext auto-creates a blanket self-service User Permission (allow=Employee, all DocTypes)
+	# when a user is linked to their Employee. For a roster-managing persona that wrongly hides
+	# every OTHER employee (empty field-employee list, 403 on any other worker) — drop only blanket
+	# Employee rows so access matches the matrix while DocType-scoped rows stay untouched.
 	"User Permission": {
 		"after_insert": "buildsuite_core.utils.employee_permissions.drop_self_service_for_managers"
 	},
