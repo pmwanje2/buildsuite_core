@@ -206,6 +206,81 @@ class TestFieldEmployee(BuildSuiteTestCase):
 				finally:
 					frappe.set_user("Administrator")
 
+	def test_single_doctype_employee_user_permission_survives_and_roster_stays_readable(self):
+		"""A DocType-scoped Employee User Permission (apply_to_all_doctypes=0 with a named
+		applicable_for DocType such as Timesheet) does not hide the Employee roster and is set
+		deliberately, not by ERPNext. It must survive insertion while the roster manager still
+		reads and lists other employees."""
+		from buildsuite_core.utils.employee_permissions import ROSTER_ROLES
+
+		other = frappe.get_doc(
+			{
+				"doctype": "Employee",
+				"first_name": "Other",
+				"company": self.company,
+				"gender": "Male",
+				"date_of_birth": "1990-01-01",
+				"date_of_joining": "2021-01-01",
+				"is_labour": 1,
+			}
+		).insert(ignore_permissions=True)
+
+		for role in sorted(ROSTER_ROLES):
+			with self.subTest(role=role):
+				email = self._make_user(role)
+				own = frappe.get_doc(
+					{
+						"doctype": "Employee",
+						"first_name": "Manager",
+						"company": self.company,
+						"gender": "Male",
+						"date_of_birth": "1985-01-01",
+						"date_of_joining": "2020-01-01",
+						"user_id": email,
+					}
+				).insert(ignore_permissions=True)
+				scoped = frappe.get_doc(
+					{
+						"doctype": "User Permission",
+						"user": email,
+						"allow": "Employee",
+						"for_value": own.name,
+						"apply_to_all_doctypes": 0,
+						"applicable_for": "Timesheet",
+					}
+				).insert(ignore_permissions=True)
+
+				self.assertTrue(
+					frappe.db.exists(
+						"User Permission",
+						{
+							"name": scoped.name,
+							"user": email,
+							"allow": "Employee",
+							"for_value": own.name,
+							"apply_to_all_doctypes": 0,
+							"applicable_for": "Timesheet",
+						},
+					),
+					f"a DocType-scoped Employee User Permission must survive for {role}",
+				)
+				self.assertFalse(
+					frappe.db.exists(
+						"User Permission",
+						{"user": email, "allow": "Employee", "apply_to_all_doctypes": 1},
+					),
+					f"the blanket self-service Employee User Permission must be dropped for {role}",
+				)
+				frappe.clear_cache()
+
+				frappe.set_user(email)
+				try:
+					self.assertTrue(frappe.has_permission("Employee", "read", doc=other.name), f"{role} read")
+					names = {e.name for e in frappe.get_list("Employee", limit_page_length=0)}
+					self.assertIn(other.name, names, f"{role} should list other workers")
+				finally:
+					frappe.set_user("Administrator")
+
 	def test_a_persona_without_employee_create_is_refused(self):
 		"""The roster bypass is role-gated: a persona the matrix does not grant Employee create
 		(Foreman) still cannot add a field worker."""
